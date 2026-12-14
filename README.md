@@ -2,6 +2,12 @@
 
 Jogo da Cobrinha completo para o **Arduino Uno** com o **LCD Keypad Shield (16x2)** encaixado diretamente em cima, agora com **efeitos sonoros 8-bit**, **Campanha de 5 Fases com Obstáculos** e **Painel Arcade Ao Vivo no PC**!
 
+## Demonstração
+
+| Painel Arcade Ao Vivo no PC (`make dashboard`) | Rodando no Hardware (Arduino Uno + LCD Shield) |
+| :---: | :---: |
+| ![Painel Arcade Ao Vivo no PC](assets/arcade-dashboard.png) | <img src="assets/lcd-hardware.jpg" alt="Arduino Uno + LCD Keypad Shield rodando o jogo" width="320" /> |
+
 ## Como funciona na tela 16x2?
 - O display 16x2 possui 16 colunas por 2 linhas de caracteres (`5x8` pixels cada).
 - Usamos **7 caracteres customizados na memória CGRAM** para dividir cada caractere em metade superior e metade inferior, formando um tabuleiro real de **16×4 células** quase quadradas.
