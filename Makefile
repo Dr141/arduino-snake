@@ -2,7 +2,7 @@ ARDUINO_CLI ?= $(shell command -v arduino-cli 2>/dev/null || echo $(HOME)/.local
 FQBN        := arduino:avr:uno
 PORT        ?= $(shell ls /dev/ttyACM* /dev/ttyUSB* 2>/dev/null | head -n 1)
 
-.PHONY: build upload monitor ports
+.PHONY: build upload dashboard check monitor ports
 
 build:
 	$(ARDUINO_CLI) compile --fqbn $(FQBN) .
@@ -13,6 +13,12 @@ upload: build
 		exit 1; \
 	fi
 	$(ARDUINO_CLI) upload -p $(PORT) --fqbn $(FQBN) .
+
+dashboard:
+	python3 dashboard.py $(if $(PORT),-p $(PORT),)
+
+check:
+	python3 dashboard.py --check $(if $(PORT),-p $(PORT),)
 
 monitor:
 	$(ARDUINO_CLI) monitor -p $(PORT) -c baudrate=115200

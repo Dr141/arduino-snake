@@ -1,43 +1,48 @@
 /*
- * SNAKEDUINO 16x4 - Jogo da Cobrinha para Arduino Uno + LCD Keypad Shield (16x2)
+ * SNAKEDUINO 16x4 v2.0 - Arduino Uno + LCD Keypad Shield (16x2)
  *
- * Truque grafico:
- *   O display 16x2 possui 16 colunas x 2 linhas de caracteres (5x8 pixels cada).
- *   Dividimos cada caractere verticalmente em 2 celulas (topo e base) usando
- *   7 caracteres customizados na CGRAM do controlador HD44780.
- *   Resultado: um tabuleiro real de 16x4 celulas quase quadradas!
- *
- * Controles no LCD Keypad Shield (pino A0):
- *   - UP / DOWN / LEFT / RIGHT : Move a cobrinha
- *   - SELECT (no menu)         : Inicia o jogo
- *   - LEFT / RIGHT (no menu)   : Alterna modo LIVRE (atravessa borda) / PAREDE
- *   - SELECT (durante o jogo)  : Pausa / Continua
- *
- * Controles extras via USB Serial (115200 baud):
- *   - W / A / S / D : Move a cobrinha
- *   - Espaco / Enter: Inicia ou Pausa
+ * Novidades da v2.0:
+ *   1. Efeitos Sonoros 8-bit (nao-bloqueantes) para Buzzer no pino A1 + GND
+ *      (com opcao de Mute apertando DOWN no menu ou 'M' no PC).
+ *   2. 3 Modos de Jogo + Campanha com 5 Fases e Obstaculos:
+ *        - <LIVRE>  : Sem paredes nas bordas, velocidade progressiva.
+ *        - <PAREDE> : Bordas fatais, velocidade progressiva.
+ *        - <FASES>  : Niveis 1 a 5 com pilares/labirintos (usando bloco ROM 0xFF
+ *                     do HD44780 sem gastar slots extras da CGRAM!).
+ *   3. Recordes independentes salvos na EEPROM para cada um dos 3 modos.
+ *   4. Telemetria em tempo real via USB Serial (115200 baud) para o Painel Arcade
+ *      ao vivo no PC (dashboard.py), com controle simultaneo pelo Shield e PC!
  */
 
 #include <LiquidCrystal.h>
 #include <EEPROM.h>
 
 // Pinagem padrao do LCD Keypad Shield 1602 (RS, EN, D4, D5, D6, D7)
-// Nota: Pino 10 (backlight) fica como INPUT (padrao) para manter a luz acesa
-// com seguranca em todas as revisoes de hardware do shield.
+// Pino 10 fica como INPUT (padrao) para manter o backlight aceso com seguranca.
 LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
 
 const uint8_t PIN_BUTTONS = A0;
+const uint8_t PIN_BUZZER  = A1; // Pino livre exposto na barra lateral direita do Shield
 
 // Dimensoes do tabuleiro virtual (16 colunas x 4 sub-linhas)
 const uint8_t GRID_W = 16;
 const uint8_t GRID_H = 4;
 const uint8_t MAX_SNAKE = GRID_W * GRID_H; // 64 segmentos
 
-// Estados possiveis de cada sub-celula
+// Estados de cada sub-celula
 enum CellType : uint8_t {
   CELL_EMPTY = 0,
   CELL_SNAKE = 1,
-  CELL_FOOD  = 2
+  CELL_FOOD  = 2,
+  CELL_WALL  = 3
+};
+
+// Modos de jogo
+enum GameMode : uint8_t {
+  MODE_FREE   = 0, // Atravessa bordas
+  MODE_WALL   = 1, // Bate nas bordas
+  MODE_STAGES = 2, // 5 fases progressivas com obstaculos
+  MODE_COUNT  = 3
 };
 
 // Botoes do shield
@@ -58,14 +63,15 @@ enum Dir : uint8_t {
   DIR_DOWN
 };
 
-// Enderecos da EEPROM para salvar o recorde
-const int EEPROM_MAGIC_ADDR = 0;
-const int EEPROM_HIGH_WRAP  = 1; // Recorde no modo Livre
-const int EEPROM_HIGH_WALL  = 2; // Recorde no modo Parede
-const uint8_t EEPROM_MAGIC  = 0x5A;
+// Enderecos da EEPROM (migra automaticamente da v1 0x5A para v2 0x5B)
+const int EEPROM_MAGIC_ADDR  = 0;
+const int EEPROM_HIGH_FREE   = 1;
+const int EEPROM_HIGH_WALL   = 2;
+const int EEPROM_HIGH_STAGES = 3;
+const uint8_t EEPROM_MAGIC_V1 = 0x5A;
+const uint8_t EEPROM_MAGIC_V2 = 0x5B;
 
-// Caracteres customizados CGRAM (0..6 para combinacoes topo/base, 7 para icone)
-// Topo usa linhas 0..2; Base usa linhas 4..6
+// Caracteres customizados CGRAM (0..6 para combinacoes topo/base, 7 para trofeu)
 byte glyphSnakeTop[8] = {
   0b11110, 0b11110, 0b11110, 0b00000,
   0b00000, 0b00000, 0b00000, 0b00000
@@ -99,7 +105,25 @@ byte glyphTrophy[8] = {
   0b00100, 0b00100, 0b01110, 0b00000
 };
 
+// --- Motor de Efeitos Sonoros 8-bit Nao-Bloqueante ---
+struct ToneStep {
+  uint16_t freq;
+  uint16_t durMs;
+};
+
+const uint8_t MAX_SFX_NOTES = 6;
+ToneStep sfxQueue[MAX_SFX_NOTES];
+uint8_t sfxCount = 0;
+uint8_t sfxIndex = 0;
+unsigned long sfxStepStartMs = 0;
+bool sfxPlaying = false;
+bool soundEnabled = true;
+
 // Estado do jogo
+GameMode gameMode = MODE_FREE;
+uint8_t currentStage = 1; // 1..5 no MODE_STAGES
+const uint8_t FRUITS_PER_STAGE = 5;
+
 uint8_t snakeX[MAX_SNAKE];
 uint8_t snakeY[MAX_SNAKE];
 uint8_t snakeLen = 3;
@@ -113,19 +137,175 @@ bool hasQueued2 = false;
 uint8_t foodX = 10;
 uint8_t foodY = 2;
 
-bool wallMode = false; // false = atravessa bordas (Livre), true = bate na borda (Parede)
 bool inGame = false;
 bool isPaused = false;
 
 uint8_t score = 0;
 unsigned long lastStepMs = 0;
-uint16_t stepDelayMs = 240;
+uint16_t stepDelayMs = 235;
 
 Button lastRawBtn = BTN_NONE;
 Button stableBtn = BTN_NONE;
 unsigned long lastDebounceMs = 0;
 
-// --- Leitura dos botoes do shield (com histerese e suporte a Serial) ---
+// Prototipos
+void showMenu();
+void sendTelemetry();
+void sendEvent(const __FlashStringHelper* msg);
+
+// --- Implementacao do Audio ---
+void playSfx(const ToneStep* notes, uint8_t count, const __FlashStringHelper* tag) {
+  Serial.print(F("@SFX "));
+  Serial.println(tag);
+
+  if (!soundEnabled || count == 0) {
+    return;
+  }
+  if (count > MAX_SFX_NOTES) count = MAX_SFX_NOTES;
+  for (uint8_t i = 0; i < count; i++) {
+    sfxQueue[i] = notes[i];
+  }
+  sfxCount = count;
+  sfxIndex = 0;
+  sfxPlaying = true;
+  sfxStepStartMs = millis();
+  if (sfxQueue[0].freq > 0) {
+    tone(PIN_BUZZER, sfxQueue[0].freq);
+  } else {
+    noTone(PIN_BUZZER);
+  }
+}
+
+void updateAudio() {
+  if (!sfxPlaying) return;
+  unsigned long now = millis();
+  if ((now - sfxStepStartMs) >= sfxQueue[sfxIndex].durMs) {
+    sfxIndex++;
+    if (sfxIndex >= sfxCount) {
+      noTone(PIN_BUZZER);
+      sfxPlaying = false;
+    } else {
+      sfxStepStartMs = now;
+      if (sfxQueue[sfxIndex].freq > 0) {
+        tone(PIN_BUZZER, sfxQueue[sfxIndex].freq);
+      } else {
+        noTone(PIN_BUZZER);
+      }
+    }
+  }
+}
+
+void sfxMenuBlip() {
+  const ToneStep n[] = {{880, 28}};
+  playSfx(n, 1, F("BLIP"));
+}
+
+void sfxStart() {
+  const ToneStep n[] = {{523, 55}, {659, 55}, {784, 80}};
+  playSfx(n, 3, F("START"));
+}
+
+void sfxEat() {
+  const ToneStep n[] = {{988, 35}, {1319, 65}};
+  playSfx(n, 2, F("EAT"));
+}
+
+void sfxPause() {
+  const ToneStep n[] = {{659, 50}, {523, 70}};
+  playSfx(n, 2, F("PAUSE"));
+}
+
+void sfxLevelUp() {
+  const ToneStep n[] = {{523, 60}, {659, 60}, {784, 60}, {1047, 130}};
+  playSfx(n, 4, F("LEVELUP"));
+}
+
+void sfxGameOver() {
+  const ToneStep n[] = {{392, 90}, {349, 90}, {330, 90}, {262, 200}};
+  playSfx(n, 4, F("GAMEOVER"));
+}
+
+void sfxNewRecord() {
+  const ToneStep n[] = {{523, 65}, {659, 65}, {784, 65}, {1047, 90}, {784, 55}, {1047, 160}};
+  playSfx(n, 6, F("RECORD"));
+}
+
+// --- EEPROM High Scores ---
+void initHighScores() {
+  uint8_t magic = EEPROM.read(EEPROM_MAGIC_ADDR);
+  if (magic == EEPROM_MAGIC_V1) {
+    // Migra recordes anteriores preservando LIVRE e PAREDE
+    EEPROM.write(EEPROM_HIGH_STAGES, 0);
+    EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC_V2);
+  } else if (magic != EEPROM_MAGIC_V2) {
+    EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC_V2);
+    EEPROM.write(EEPROM_HIGH_FREE, 0);
+    EEPROM.write(EEPROM_HIGH_WALL, 0);
+    EEPROM.write(EEPROM_HIGH_STAGES, 0);
+  }
+}
+
+int getModeEepromAddr(GameMode m) {
+  if (m == MODE_WALL)   return EEPROM_HIGH_WALL;
+  if (m == MODE_STAGES) return EEPROM_HIGH_STAGES;
+  return EEPROM_HIGH_FREE;
+}
+
+uint8_t getHighScore() {
+  return EEPROM.read(getModeEepromAddr(gameMode));
+}
+
+bool updateHighScore(uint8_t newScore) {
+  int addr = getModeEepromAddr(gameMode);
+  uint8_t best = EEPROM.read(addr);
+  if (newScore > best) {
+    EEPROM.write(addr, newScore);
+    return true;
+  }
+  return false;
+}
+
+// --- Obstaculos e Bordas por Modo / Fase ---
+bool hasSolidBorders() {
+  if (gameMode == MODE_WALL) return true;
+  if (gameMode == MODE_STAGES && currentStage >= 4) return true;
+  return false;
+}
+
+// Cada obstaculo ocupa 1 caractere inteiro do LCD (2 sub-celulas verticais:
+// lcdRow 0 -> y=0,1; lcdRow 1 -> y=2,3) e eh desenhado com (char)0xFF da ROM.
+bool isWallBlock(uint8_t x, uint8_t lcdRow) {
+  if (gameMode != MODE_STAGES) return false;
+
+  switch (currentStage) {
+    case 1:
+      return false;
+    case 2:
+      // 2 pilares alternados (zigue-zague aberto)
+      return (x == 5 && lcdRow == 0) ||
+             (x == 10 && lcdRow == 1);
+    case 3:
+      // 3 pilares cruzados
+      return (x == 3 && lcdRow == 1) ||
+             (x == 8 && lcdRow == 0) ||
+             (x == 12 && lcdRow == 1);
+    case 4:
+      // Bordas ativas + 2 pilares
+      return (x == 5 && lcdRow == 0) ||
+             (x == 10 && lcdRow == 1);
+    default: // Fase 5 (Chefao)
+      // Bordas ativas + slalom de 3 pilares
+      return (x == 4 && lcdRow == 0) ||
+             (x == 8 && lcdRow == 1) ||
+             (x == 12 && lcdRow == 0);
+  }
+}
+
+bool isWallAt(uint8_t x, uint8_t y) {
+  return isWallBlock(x, y / 2);
+}
+
+// --- Leitura de Botoes e Comandos Serial ---
 Button readRawShieldButton() {
   int adc = analogRead(PIN_BUTTONS);
   if (adc < 60)  return BTN_RIGHT;
@@ -136,9 +316,23 @@ Button readRawShieldButton() {
   return BTN_NONE;
 }
 
-// Retorna um botao apenas no momento em que ele eh pressionado (borda de subida)
+void toggleSound() {
+  soundEnabled = !soundEnabled;
+  if (!soundEnabled) {
+    noTone(PIN_BUZZER);
+    sfxPlaying = false;
+  } else {
+    sfxMenuBlip();
+  }
+  sendEvent(soundEnabled ? F("Som ativado") : F("Som mutado"));
+  if (!inGame) {
+    showMenu();
+  }
+  sendTelemetry();
+}
+
 Button pollButtonPress() {
-  // 1. Checa comandos pela porta USB Serial (opcional)
+  // 1. Comandos via USB Serial (Painel PC ou Monitor Serial)
   while (Serial.available() > 0) {
     char c = Serial.read();
     if (c == 'w' || c == 'W') return BTN_UP;
@@ -146,9 +340,23 @@ Button pollButtonPress() {
     if (c == 'a' || c == 'A') return BTN_LEFT;
     if (c == 'd' || c == 'D') return BTN_RIGHT;
     if (c == ' ' || c == '\n' || c == '\r') return BTN_SELECT;
+    if (c == 'm' || c == 'M') {
+      toggleSound();
+      continue;
+    }
+    if (c == 'q' || c == 'Q') {
+      sendTelemetry();
+      continue;
+    }
+    if (!inGame && (c >= '1' && c <= '3')) {
+      gameMode = (GameMode)(c - '1');
+      sfxMenuBlip();
+      showMenu();
+      sendTelemetry();
+    }
   }
 
-  // 2. Checa botoes analogicos no pino A0 com debounce de 25 ms
+  // 2. Botoes analogicos no pino A0 com debounce de 25 ms
   Button raw = readRawShieldButton();
   unsigned long now = millis();
   if (raw != lastRawBtn) {
@@ -165,30 +373,7 @@ Button pollButtonPress() {
   return BTN_NONE;
 }
 
-// --- EEPROM High Score ---
-void initHighScores() {
-  if (EEPROM.read(EEPROM_MAGIC_ADDR) != EEPROM_MAGIC) {
-    EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
-    EEPROM.write(EEPROM_HIGH_WRAP, 0);
-    EEPROM.write(EEPROM_HIGH_WALL, 0);
-  }
-}
-
-uint8_t getHighScore() {
-  return EEPROM.read(wallMode ? EEPROM_HIGH_WALL : EEPROM_HIGH_WRAP);
-}
-
-bool updateHighScore(uint8_t newScore) {
-  int addr = wallMode ? EEPROM_HIGH_WALL : EEPROM_HIGH_WRAP;
-  uint8_t best = EEPROM.read(addr);
-  if (newScore > best) {
-    EEPROM.write(addr, newScore);
-    return true;
-  }
-  return false;
-}
-
-// --- Logica do Tabuleiro ---
+// --- Logica do Jogo ---
 bool isOpposite(Dir a, Dir b) {
   return (a == DIR_RIGHT && b == DIR_LEFT) ||
          (a == DIR_LEFT  && b == DIR_RIGHT) ||
@@ -220,11 +405,15 @@ bool isSnakeAt(uint8_t x, uint8_t y, bool ignoreTail = false) {
   return false;
 }
 
+bool isCellOccupied(uint8_t x, uint8_t y) {
+  return isWallAt(x, y) || isSnakeAt(x, y);
+}
+
 void spawnFood() {
   uint8_t freeCount = 0;
   for (uint8_t y = 0; y < GRID_H; y++) {
     for (uint8_t x = 0; x < GRID_W; x++) {
-      if (!isSnakeAt(x, y)) {
+      if (!isCellOccupied(x, y)) {
         freeCount++;
       }
     }
@@ -235,7 +424,7 @@ void spawnFood() {
   uint8_t idx = 0;
   for (uint8_t y = 0; y < GRID_H; y++) {
     for (uint8_t x = 0; x < GRID_W; x++) {
-      if (!isSnakeAt(x, y)) {
+      if (!isCellOccupied(x, y)) {
         if (idx == target) {
           foodX = x;
           foodY = y;
@@ -248,12 +437,14 @@ void spawnFood() {
 }
 
 CellType getCell(uint8_t x, uint8_t y) {
+  if (isWallAt(x, y))  return CELL_WALL;
   if (isSnakeAt(x, y)) return CELL_SNAKE;
   if (x == foodX && y == foodY) return CELL_FOOD;
   return CELL_EMPTY;
 }
 
 char mapPairToChar(CellType top, CellType bot) {
+  if (top == CELL_WALL || bot == CELL_WALL)   return (char)0xFF;
   if (top == CELL_EMPTY && bot == CELL_EMPTY) return ' ';
   if (top == CELL_SNAKE && bot == CELL_EMPTY) return (char)0;
   if (top == CELL_EMPTY && bot == CELL_SNAKE) return (char)1;
@@ -278,11 +469,68 @@ void renderBoard() {
   }
 }
 
-// --- Telas de Menu, Pausa e Fim de Jogo ---
+// --- Telemetria para o Painel Ao Vivo no PC ---
+const __FlashStringHelper* getModeName() {
+  if (gameMode == MODE_WALL)   return F("PAREDE");
+  if (gameMode == MODE_STAGES) return F("FASES");
+  return F("LIVRE");
+}
+
+void sendEvent(const __FlashStringHelper* msg) {
+  Serial.print(F("@EVENT "));
+  Serial.println(msg);
+}
+
+void sendTelemetry() {
+  Serial.print(F("@STATE mode="));
+  Serial.print(getModeName());
+  Serial.print(F(" stage="));
+  Serial.print(gameMode == MODE_STAGES ? currentStage : 1);
+  Serial.print(F(" score="));
+  Serial.print(score);
+  Serial.print(F(" best="));
+  Serial.print(getHighScore());
+  Serial.print(F(" len="));
+  Serial.print(snakeLen);
+  Serial.print(F(" delay="));
+  Serial.print(stepDelayMs);
+  Serial.print(F(" inGame="));
+  Serial.print(inGame ? 1 : 0);
+  Serial.print(F(" paused="));
+  Serial.print(isPaused ? 1 : 0);
+  Serial.print(F(" sound="));
+  Serial.print(soundEnabled ? 1 : 0);
+  Serial.print(F(" borders="));
+  Serial.println(hasSolidBorders() ? 1 : 0);
+
+  Serial.print(F("@BOARD "));
+  for (uint8_t y = 0; y < GRID_H; y++) {
+    for (uint8_t x = 0; x < GRID_W; x++) {
+      if (!inGame) {
+        Serial.write('.');
+      } else if (isWallAt(x, y)) {
+        Serial.write('#');
+      } else if (snakeX[0] == x && snakeY[0] == y) {
+        Serial.write('O');
+      } else if (isSnakeAt(x, y)) {
+        Serial.write('o');
+      } else if (x == foodX && y == foodY) {
+        Serial.write('*');
+      } else {
+        Serial.write('.');
+      }
+    }
+  }
+  Serial.println();
+}
+
+// --- Telas de Menu, Transicao de Fase, Pausa e Fim de Jogo ---
 void showMenu() {
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print(F("SNAKE 16x4 "));
+  lcd.print(F("SNAKE"));
+  lcd.print(soundEnabled ? F(" ") : F("x"));
+  lcd.print(F("     "));
   lcd.write((uint8_t)7);
   lcd.print(':');
   uint8_t best = getHighScore();
@@ -290,41 +538,117 @@ void showMenu() {
   lcd.print(best);
 
   lcd.setCursor(0, 1);
-  if (wallMode) {
+  if (gameMode == MODE_FREE) {
+    lcd.print(F("<LIVRE>  [START]"));
+  } else if (gameMode == MODE_WALL) {
     lcd.print(F("<PAREDE> [START]"));
   } else {
-    lcd.print(F("<LIVRE>  [START]"));
+    lcd.print(F("<FASES>  [START]"));
   }
 }
 
-void startGame() {
-  randomSeed(micros() ^ analogRead(A1) ^ analogRead(A2));
+void resetSnakeForStage(uint8_t startLen) {
+  if (startLen < 3) startLen = 3;
+  if (startLen > 6) startLen = 6;
+  snakeLen = startLen;
 
-  snakeLen = 3;
-  snakeX[0] = 4; snakeY[0] = 1; // Cabeca
-  snakeX[1] = 3; snakeY[1] = 1;
-  snakeX[2] = 2; snakeY[2] = 1;
+  // Posiciona com seguranca na linha livre y=2 (ou y=1 na Fase 1/2)
+  uint8_t safeY = 2;
+  // Em todas as fases (1..5), x=0..2 na linha y=2 (lcdRow=1) eh 100% livre de pilares!
+  // (Na Fase 3 ha pilar em x=3,lcdRow=1 -> entao usamos y=0 para Fase 3!)
+  if (gameMode == MODE_STAGES && currentStage == 3) {
+    safeY = 0;
+  }
+
+  for (uint8_t i = 0; i < snakeLen; i++) {
+    snakeX[i] = (i <= 2) ? (2 - i) : 0;
+    snakeY[i] = safeY;
+  }
 
   currentDir = DIR_RIGHT;
   hasQueued1 = false;
   hasQueued2 = false;
+}
+
+void showStageBanner(uint8_t stageNum) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(F("  == FASE "));
+  lcd.print(stageNum);
+  lcd.print(F(" ==  "));
+
+  lcd.setCursor(0, 1);
+  if (stageNum == 1)      lcd.print(F(" Aquecimento!   "));
+  else if (stageNum == 2) lcd.print(F(" Pilares Duplos "));
+  else if (stageNum == 3) lcd.print(F(" Portao Cruzado "));
+  else if (stageNum == 4) lcd.print(F(" BORDAS ATIVAS! "));
+  else                    lcd.print(F(" LABIRINTO FINAL"));
+
+  // Mantem o audio tocando durante o banner
+  unsigned long t0 = millis();
+  while ((millis() - t0) < 1150) {
+    updateAudio();
+    delay(5);
+  }
+}
+
+void startGame() {
+  randomSeed(micros() ^ analogRead(A4) ^ analogRead(A5));
+
+  currentStage = 1;
   score = 0;
-  stepDelayMs = 240;
+  stepDelayMs = 235;
   isPaused = false;
   inGame = true;
+
+  resetSnakeForStage(3);
+  sfxStart();
+
+  if (gameMode == MODE_STAGES) {
+    showStageBanner(1);
+  }
 
   spawnFood();
   lcd.clear();
   renderBoard();
   lastStepMs = millis();
 
-  Serial.println(F("=== NOVO JOGO INICIADO ==="));
+  sendEvent(F("Nova partida iniciada!"));
+  sendTelemetry();
+}
+
+void advanceStage() {
+  currentStage++;
+  sfxLevelUp();
+
+  Serial.print(F("@EVENT Subiu para a FASE "));
+  Serial.println(currentStage);
+
+  showStageBanner(currentStage);
+
+  // Reposiciona a cobra com seguranca no novo mapa com bonus leve de tamanho
+  resetSnakeForStage(2 + currentStage);
+  if (stepDelayMs > 115) {
+    stepDelayMs -= 10;
+  }
+
+  spawnFood();
+  lcd.clear();
+  renderBoard();
+  lastStepMs = millis();
+  sendTelemetry();
 }
 
 void showPauseScreen() {
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print(F("== PAUSADO ==   "));
+  if (gameMode == MODE_STAGES) {
+    lcd.print(F("PAUSA  [FASE "));
+    lcd.print(currentStage);
+    lcd.print(F("] "));
+  } else {
+    lcd.print(F("== PAUSADO ==   "));
+  }
   lcd.setCursor(0, 1);
   lcd.print(F("Pts:"));
   lcd.print(score);
@@ -333,27 +657,33 @@ void showPauseScreen() {
 
 void finishGame(bool victory) {
   inGame = false;
+  isPaused = false;
   bool newRecord = updateHighScore(score);
 
-  Serial.print(victory ? F("VITORIA! ") : F("FIM DE JOGO! "));
-  Serial.print(F("Pontos: "));
-  Serial.print(score);
-  if (newRecord) Serial.print(F(" (NOVO RECORDE!)"));
-  Serial.println();
+  if (victory || newRecord) {
+    sfxNewRecord();
+  } else {
+    sfxGameOver();
+  }
 
-  // Pisca brevemente o tabuleiro antes de mostrar o placar
+  sendEvent(victory ? F("VITORIA! Tela zerada!") :
+            (newRecord ? F("FIM DE JOGO - NOVO RECORDE!") : F("FIM DE JOGO")));
+  sendTelemetry();
+
+  // Pisca o tabuleiro mantendo o som 8-bit rodando
   for (uint8_t i = 0; i < 2; i++) {
     lcd.noDisplay();
-    delay(180);
+    unsigned long t = millis();
+    while (millis() - t < 180) { updateAudio(); delay(5); }
     lcd.display();
-    delay(180);
+    t = millis();
+    while (millis() - t < 180) { updateAudio(); delay(5); }
   }
-  delay(250);
 
   lcd.clear();
   lcd.setCursor(0, 0);
   if (victory) {
-    lcd.print(F("TELA ZERADA! "));
+    lcd.print(F("ZEROU TUDO!  "));
     lcd.write((uint8_t)7);
   } else if (newRecord) {
     lcd.print(F("NOVO RECORDE! "));
@@ -368,9 +698,9 @@ void finishGame(bool victory) {
   lcd.print(F(" Rec:"));
   lcd.print(getHighScore());
 
-  // Aguarda soltar e apertar SELECT (ou 4s + qualquer botao)
   unsigned long endWait = millis();
   while (true) {
+    updateAudio();
     Button b = pollButtonPress();
     if (b == BTN_SELECT || (b != BTN_NONE && (millis() - endWait) > 800)) {
       break;
@@ -379,6 +709,7 @@ void finishGame(bool victory) {
   }
 
   showMenu();
+  sendTelemetry();
 }
 
 void stepGame() {
@@ -403,7 +734,7 @@ void stepGame() {
   }
 
   // Verifica bordas
-  if (wallMode) {
+  if (hasSolidBorders()) {
     if (nextX < 0 || nextX >= (int8_t)GRID_W || nextY < 0 || nextY >= (int8_t)GRID_H) {
       finishGame(false);
       return;
@@ -415,15 +746,24 @@ void stepGame() {
     else if (nextY >= (int8_t)GRID_H) nextY = 0;
   }
 
-  bool eating = ((uint8_t)nextX == foodX && (uint8_t)nextY == foodY);
+  uint8_t ux = (uint8_t)nextX;
+  uint8_t uy = (uint8_t)nextY;
 
-  // Colisao com o proprio corpo (se nao estiver comendo, a cauda vai sair do lugar)
-  if (isSnakeAt((uint8_t)nextX, (uint8_t)nextY, !eating)) {
+  // Verifica colisao com obstaculos das fases
+  if (isWallAt(ux, uy)) {
     finishGame(false);
     return;
   }
 
-  // Desloca segmentos do corpo
+  bool eating = (ux == foodX && uy == foodY);
+
+  // Verifica colisao com o proprio corpo
+  if (isSnakeAt(ux, uy, !eating)) {
+    finishGame(false);
+    return;
+  }
+
+  // Move corpo
   if (eating && snakeLen < MAX_SNAKE) {
     snakeLen++;
   }
@@ -431,19 +771,32 @@ void stepGame() {
     snakeX[i] = snakeX[i - 1];
     snakeY[i] = snakeY[i - 1];
   }
-  snakeX[0] = (uint8_t)nextX;
-  snakeY[0] = (uint8_t)nextY;
+  snakeX[0] = ux;
+  snakeY[0] = uy;
 
   if (eating) {
     score++;
-    // Acelera gradualmente ate 95 ms por passo
     if (stepDelayMs > 95) {
-      stepDelayMs -= 5;
+      stepDelayMs -= 4;
     }
-    Serial.print(F("Pontos: "));
-    Serial.println(score);
 
-    if (snakeLen >= MAX_SNAKE) {
+    // Checa progressao de fase no modo Campanha (<FASES>)
+    if (gameMode == MODE_STAGES && currentStage < 5 && (score % FRUITS_PER_STAGE == 0)) {
+      renderBoard();
+      advanceStage();
+      return;
+    }
+
+    sfxEat();
+
+    // Checa se preencheu todo o espaco livre do mapa
+    uint8_t totalWalls = 0;
+    for (uint8_t wy = 0; wy < GRID_H; wy++) {
+      for (uint8_t wx = 0; wx < GRID_W; wx++) {
+        if (isWallAt(wx, wy)) totalWalls++;
+      }
+    }
+    if (snakeLen >= (MAX_SNAKE - totalWalls)) {
       renderBoard();
       finishGame(true);
       return;
@@ -452,10 +805,13 @@ void stepGame() {
   }
 
   renderBoard();
+  sendTelemetry();
 }
 
 void setup() {
   Serial.begin(115200);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
 
   lcd.begin(16, 2);
   lcd.createChar(0, glyphSnakeTop);
@@ -469,33 +825,49 @@ void setup() {
 
   initHighScores();
 
-  Serial.println(F("SNAKE 16x4 pronto! Use os botoes do LCD Shield ou W/A/S/D."));
+  sendEvent(F("SNAKE 16x4 v2.0 pronto!"));
   showMenu();
+  sendTelemetry();
 }
 
 void loop() {
+  updateAudio();
   Button btn = pollButtonPress();
 
   if (!inGame) {
-    if (btn == BTN_LEFT || btn == BTN_RIGHT) {
-      wallMode = !wallMode;
+    if (btn == BTN_LEFT) {
+      gameMode = (GameMode)((gameMode + MODE_COUNT - 1) % MODE_COUNT);
+      sfxMenuBlip();
       showMenu();
-    } else if (btn == BTN_SELECT || btn == BTN_UP || btn == BTN_DOWN) {
+      sendTelemetry();
+    } else if (btn == BTN_RIGHT) {
+      gameMode = (GameMode)((gameMode + 1) % MODE_COUNT);
+      sfxMenuBlip();
+      showMenu();
+      sendTelemetry();
+    } else if (btn == BTN_DOWN) {
+      // Atalho no proprio Shield para ligar/mutar som no menu!
+      toggleSound();
+    } else if (btn == BTN_SELECT || btn == BTN_UP) {
       startGame();
     }
     return;
   }
 
-  // Durante o jogo
+  // Durante a partida
   if (btn == BTN_SELECT) {
     isPaused = !isPaused;
+    sfxPause();
     if (isPaused) {
       showPauseScreen();
+      sendEvent(F("Jogo pausado"));
     } else {
       lcd.clear();
       renderBoard();
       lastStepMs = millis();
+      sendEvent(F("Jogo retomado"));
     }
+    sendTelemetry();
     return;
   }
 
